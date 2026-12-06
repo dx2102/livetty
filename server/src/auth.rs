@@ -107,9 +107,11 @@ pub fn session_token(headers: &HeaderMap) -> Option<String> {
     None
 }
 
+/// `auth` is crypto::auth_token(password), computed in the browser. The
+/// password itself never goes over the wire, see crypto.rs.
 #[derive(serde::Deserialize)]
 pub struct LoginReq {
-    password: String,
+    auth: String,
 }
 
 pub async fn login(
@@ -123,7 +125,7 @@ pub async fn login(
         )
             .into_response();
     }
-    if !ct_eq(&body.password, &app.cfg.password) {
+    if !ct_eq(&body.auth, &app.auth_token) {
         app.sessions.record_failure();
         return (
             StatusCode::UNAUTHORIZED,
@@ -158,13 +160,14 @@ pub async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Response
         .into_response()
 }
 
+/// Only tells the browser whether its session cookie is still good. The home
+/// directory comes in the encrypted WS hello instead.
 pub async fn me() -> Json<serde_json::Value> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    Json(serde_json::json!({"ok": true, "home": home, "hostname": host}))
+    Json(serde_json::json!({"ok": true}))
+}
+
+pub fn home() -> String {
+    std::env::var("HOME").unwrap_or_else(|_| "/".into())
 }
 
 /// Auth middleware: everything under /api and /ws requires a valid session, except /api/login.

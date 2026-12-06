@@ -1,8 +1,18 @@
-import { api, CHUNK, type FileEntry } from './api'
+import { api, bindApi, type FileEntry } from './api'
 import { WsClient, type TermInfo, type WsEvent } from './wsclient'
 import { TermPane } from './termpane'
 import { EditorPane } from './editorpane'
 import { confirmDialog } from './dialog'
+import { clearKey } from './crypto'
+
+/** Transfers above this size show a progress note. */
+const BIG = 4 * 1024 * 1024
+/**
+ * Downloads are decrypted by the page, so the page saves them. Above this
+ * size they stream straight to disk where the browser allows it (Chrome,
+ * Edge: a save dialog), instead of being collected in memory first.
+ */
+const STREAM_TO_DISK = 256 * 1024 * 1024
 
 type PaneKind = 'term' | 'file' | 'settings'
 
@@ -110,13 +120,13 @@ function h<K extends keyof HTMLElementTagNameMap>(
 }
 
 export class App {
-  private ws = new WsClient()
+  private ws: WsClient
   private terminals = new Map<number, TermInfo>()
   private tabs = new Map<string, Tab>()
   private activeKey: string | null = null
-  private home: string
-  private hostname: string
-  private cwd: string
+  /** Both arrive with the server's first (encrypted) hello. */
+  private home = ''
+  private cwd = ''
 
   // DOM
   private root!: HTMLElement
@@ -135,10 +145,9 @@ export class App {
   private dropOverlay!: HTMLElement
   private dropBound = false
 
-  constructor(home: string, hostname: string) {
-    this.home = home
-    this.hostname = hostname
-    this.cwd = home
+  constructor(key: CryptoKey) {
+    this.ws = new WsClient(key)
+    bindApi(this.ws, key)
   }
 
   mount(root: HTMLElement) {
@@ -242,10 +251,15 @@ export class App {
       }
     }
     this.ws.onDown = () => this.setStatus(false)
+    // The stored key doesn't match the server's (password changed): log in again.
+    this.ws.onKeyError = async () => {
+      await clearKey()
+      await api.logout().catch(() => {})
+      location.reload()
+    }
     this.ws.connect()
 
     this.renderSide()
-    void this.loadDir(this.cwd)
 
     window.addEventListener('beforeunload', (e) => {
       for (const t of this.tabs.values()) {
@@ -270,6 +284,10 @@ export class App {
         this.terminals.clear()
         for (const t of ev.terminals) this.terminals.set(t.id, t)
         this.renderTermsIfShown()
+        if (!this.home) {
+          this.home = this.cwd = ev.home
+          void this.loadDir(this.cwd)
+        }
         break
       case 'create_ok':
         this.terminals.set(ev.term.id, ev.term)
@@ -731,7 +749,7 @@ export class App {
     const list = h('div', 'py-1 min-h-32')
     this.rebuildDropOverlay()
     // parent dir
-    if (this.cwd !== '/') {
+    if (this.cwd && this.cwd !== '/') {
       const up = h('div', 'px-2 py-1 text-base text-gray-500 hover:bg-gray-100 cursor-pointer select-none', '.. /')
       up.onmousedown = (e) => {
         if (e.button !== 0) return
@@ -768,14 +786,7 @@ export class App {
         if (!ent.is_dir) {
           items.push({
             label: 'Download',
-            onclick: () => {
-              const a = document.createElement('a')
-              a.href = api.downloadUrl(full)
-              a.download = ent.name
-              document.body.appendChild(a)
-              a.click()
-              a.remove()
-            },
+            onclick: () => void this.downloadFile(full, ent.name, ent.size),
           })
         }
         items.push({
@@ -859,8 +870,7 @@ export class App {
       for (const f of files) {
         const dest = `${this.cwd === '/' ? '' : this.cwd}/${f.name}`
         try {
-          if (f.size > CHUNK) await this.uploadBig(dest, f)
-          else await api.upload(dest, f)
+          await this.withProgress(`Uploading ${f.name}`, f.size, (p) => api.upload(dest, f, p))
           ok++
         } catch (err: any) {
           failed.push(`${f.name}: ${err.message}`)
@@ -926,21 +936,74 @@ export class App {
 
   // ---------- misc ----------
 
-  /** Resumable upload with a progress note that stays up until it ends. */
-  private async uploadBig(dest: string, f: File) {
+  /** Run a transfer; big ones get a progress note that stays up until it ends. */
+  private async withProgress(
+    label: string,
+    size: number,
+    run: (onProgress: (done: number, total: number) => void) => Promise<void>,
+  ) {
+    if (size <= BIG) return run(() => {})
     const note = h(
       'div',
       'fixed bottom-4 left-4 bg-gray-800 text-white text-base rounded px-3 py-2 shadow-lg z-50 max-w-md tabular-nums',
-      `Uploading ${f.name}`,
+      label,
     )
     document.body.appendChild(note)
     const mb = (n: number) => (n / 1048576).toFixed(0)
     try {
-      await api.uploadResumable(dest, f, (sent, total) => {
-        note.textContent = `Uploading ${f.name}  ${mb(sent)} / ${mb(total)} MB`
+      await run((done, total) => {
+        note.textContent = `${label}  ${mb(done)} / ${mb(total)} MB`
       })
     } finally {
       note.remove()
+    }
+  }
+
+  private async downloadFile(path: string, name: string, size: number) {
+    let write: (b: Uint8Array) => unknown
+    let finish: () => unknown
+    let abort = () => {}
+    const picker = (window as any).showSaveFilePicker
+    if (size > STREAM_TO_DISK && picker) {
+      let out: any
+      try {
+        // First thing in the click handler: the picker needs the user's click.
+        out = await (await picker({ suggestedName: name })).createWritable()
+      } catch {
+        return // dialog cancelled
+      }
+      write = (b) => out.write(b)
+      finish = () => out.close()
+      abort = () => void out.abort()
+    } else {
+      const parts: BlobPart[] = []
+      let pending = 0
+      write = (b) => {
+        parts.push(b as Uint8Array<ArrayBuffer>)
+        // Folding pieces into a Blob now and then lets the browser move them
+        // out of the page's memory.
+        if ((pending += b.length) > 64 * 1024 * 1024) {
+          parts.splice(0, parts.length, new Blob(parts))
+          pending = 0
+        }
+      }
+      finish = () => {
+        const url = URL.createObjectURL(new Blob(parts))
+        const a = document.createElement('a')
+        a.href = url
+        a.download = name
+        document.body.appendChild(a)
+        a.click()
+        a.remove()
+        setTimeout(() => URL.revokeObjectURL(url), 60_000)
+      }
+    }
+    try {
+      await this.withProgress(`Downloading ${name}`, size, (p) => api.download(path, write, p))
+      await finish()
+    } catch (e: any) {
+      abort()
+      this.toast(`Download failed, ${name}: ${e.message}`)
     }
   }
 

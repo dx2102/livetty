@@ -1,23 +1,31 @@
+use crate::crypto;
 use crate::term::{Event, SubMsg};
 use crate::App;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        State,
+        Query, State,
     },
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 /// Frame format (bidirectional, always binary): [type: u8][term_id: u32 LE][payload]
 /// type 0: raw terminal bytes (S→C output / C→S input)
 /// type 1: JSON (control/events; term_id set to 0)
+/// type 2: file request / reply (see rpc.rs); the id field is a request id
+///
+/// Browser connections wrap every frame in AES-GCM after a nonce exchange
+/// (see crypto.rs). The local UNIX socket carries frames as they are.
 const FT_BYTES: u8 = 0;
 const FT_JSON: u8 = 1;
+const FT_RPC: u8 = 2;
 
 /// Outbound slice size: prevents any single frame from hogging the connection (app-level muxing fairness).
 const SLICE: usize = 32 * 1024;
@@ -60,9 +68,12 @@ fn origin_ok(headers: &HeaderMap, app: &App) -> bool {
     !origin_host.is_empty() && origin_host == host
 }
 
+/// `?quiet` marks the browser's second connection, used only for file
+/// transfers, so it is not sent terminal events it would ignore anyway.
 pub async fn ws_handler(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
     ws: WebSocketUpgrade,
     trusted: Option<axum::Extension<crate::TrustedLocal>>,
 ) -> Response {
@@ -70,16 +81,38 @@ pub async fn ws_handler(
     if trusted.is_none() && !origin_ok(&headers, &app) {
         return (StatusCode::FORBIDDEN, "bad origin").into_response();
     }
-    ws.on_upgrade(move |sock| conn(sock, app))
+    let encrypt = trusted.is_none();
+    let quiet = q.contains_key("quiet");
+    ws.on_upgrade(move |sock| conn(sock, app, encrypt, quiet))
 }
 
-async fn conn(sock: WebSocket, app: Arc<App>) {
+async fn conn(mut sock: WebSocket, app: Arc<App>, encrypt: bool, quiet: bool) {
+    // Nonce exchange: ours first, then the browser's. Both in plain text.
+    let (mut seal, mut open) = (None, None);
+    if encrypt {
+        let server_nonce: [u8; crypto::NONCE_LEN] = rand::random();
+        if sock.send(Message::Binary(Bytes::copy_from_slice(&server_nonce))).await.is_err() {
+            return;
+        }
+        let client_nonce = match tokio::time::timeout(Duration::from_secs(10), sock.recv()).await {
+            Ok(Some(Ok(Message::Binary(b)))) if b.len() == crypto::NONCE_LEN => b,
+            _ => return,
+        };
+        let (s2c, c2s) = crypto::session(&app.key, &client_nonce, &server_nonce);
+        (seal, open) = (Some(s2c), Some(c2s));
+    }
+
     let (mut ws_tx, mut ws_rx) = sock.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(OUT_QUEUE);
 
-    // Writer task: outbound queue → WS
+    // Writer task: outbound queue → WS. The only place that encrypts, so the
+    // nonce counter follows the order messages actually go out in.
     let writer = tokio::spawn(async move {
         while let Some(m) = out_rx.recv().await {
+            let m = match (&mut seal, m) {
+                (Some(ch), Message::Binary(b)) => Message::Binary(ch.seal(&b).into()),
+                (_, m) => m,
+            };
             if ws_tx.send(m).await.is_err() {
                 break;
             }
@@ -102,7 +135,7 @@ async fn conn(sock: WebSocket, app: Arc<App>) {
     let mut brx = app.events.subscribe();
     let btx = out_tx.clone();
     let bcaster = tokio::spawn(async move {
-        loop {
+        while !quiet {
             match brx.recv().await {
                 Ok(ev) => {
                     if btx.send(event_frame(&ev)).await.is_err() {
@@ -120,6 +153,7 @@ async fn conn(sock: WebSocket, app: Arc<App>) {
         .send(json_frame(&serde_json::json!({
             "ev": "hello",
             "terminals": app.terms.list(),
+            "home": crate::auth::home(),
         })))
         .await;
 
@@ -127,6 +161,19 @@ async fn conn(sock: WebSocket, app: Arc<App>) {
     while let Some(Ok(msg)) = ws_rx.next().await {
         match msg {
             Message::Binary(b) => {
+                let b = match &mut open {
+                    Some(ch) => match ch.open(&b) {
+                        Some(plain) => Bytes::from(plain),
+                        // Wrong key, or someone in between altered, dropped
+                        // or replayed a message. Nothing after it can be
+                        // trusted, and the counters are out of step anyway.
+                        None => {
+                            tracing::warn!("undecryptable WS message, closing the connection");
+                            break;
+                        }
+                    },
+                    None => b,
+                };
                 if b.len() < 5 {
                     continue;
                 }
@@ -140,6 +187,17 @@ async fn conn(sock: WebSocket, app: Arc<App>) {
                     FT_JSON => {
                         if let Ok(op) = serde_json::from_slice::<Op>(&payload) {
                             handle_op(&app, &out_tx, op).await;
+                        }
+                    }
+                    // Handled one at a time, in order: upload pieces must
+                    // land in the order they were sent. Transfers use their
+                    // own connection, so they never hold up terminal input.
+                    FT_RPC => {
+                        let reply = tokio::task::spawn_blocking(move || crate::rpc::handle(&payload))
+                            .await
+                            .unwrap_or_default();
+                        if out_tx.send(frame(FT_RPC, id, &reply)).await.is_err() {
+                            break;
                         }
                     }
                     _ => {}

@@ -2,6 +2,7 @@ import '@unocss/reset/tailwind.css'
 import 'virtual:uno.css'
 import { api } from './api'
 import { App } from './app'
+import { fromPassword, loadKey, saveKey } from './crypto'
 
 const root = document.getElementById('app')!
 
@@ -23,7 +24,11 @@ function renderLogin() {
     e.preventDefault()
     err.classList.add('hidden')
     try {
-      await api.login(input.value)
+      // The password stays in this page: only a token derived from it is
+      // sent, and the encryption key derived from it is kept locally.
+      const { auth, key } = await fromPassword(input.value)
+      await api.login(auth)
+      await saveKey(key)
       location.reload()
     } catch (ex: any) {
       err.textContent = ex.message
@@ -33,12 +38,16 @@ function renderLogin() {
 }
 
 async function boot() {
+  let loggedIn = false
   try {
-    const me = await api.me()
-    new App(me.home, me.hostname).mount(root)
-  } catch {
-    renderLogin()
-  }
+    await api.me()
+    loggedIn = true
+  } catch {}
+  // A session without a stored key (e.g. site data partly cleared) can't
+  // decrypt anything, so it needs the password again too.
+  const key = loggedIn ? await loadKey() : undefined
+  if (key) new App(key).mount(root)
+  else renderLogin()
 }
 
 void boot()

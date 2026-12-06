@@ -53,11 +53,27 @@ Prebuilt binaries: `linux-x86_64`, `linux-aarch64`, `macos-aarch64` (Apple Silic
 ## Features
 
 - Token / password login, hardened for public exposure (HttpOnly + Secure + SameSite=Strict cookie, constant-time compare, failure rate-limit, WS Origin check to defeat cross-site hijacking)
+- Its own encryption on top of HTTPS, so the tunnel provider can't read your terminals, files or password (see [Encryption](#encryption))
 - Terminals persist across disconnects and self-heal (server-authoritative state, snapshot replay, no visual garbage)
 - Mouse scrolling stays in the browser, so it's instant (unlike a ttyd + tmux setup, where every wheel event round-trips through the server)
 - ANSI control sequences never get split mid-stream, so no visual garbage
 - All terminals share one WebSocket connection: opening a new terminal is instant, no per-session TCP handshake latency
 - tmux/zellij-style local CLI: drive terminals from your shell (spawn new ones, send keystrokes, capture snapshots, list, kill)
+
+## Encryption
+
+A tunnel like cloudflared ends HTTPS at the provider's edge. Without anything else, the provider could read all of it: keystrokes, terminal output, files, and the password when you log in. So livetty encrypts again between the browser and the server:
+
+- The browser derives two values from the password with HKDF-SHA256. One is sent to log in. The other never leaves the browser and is the root of the encryption keys. The password itself is never sent.
+- Each WebSocket connection starts with fresh random nonces from both sides and derives its own AES-256-GCM keys from them. Terminal traffic and all file operations (listing, editing, uploads, downloads) go over this connection. A message that was altered, replayed or reordered fails to decrypt, and the server drops the connection.
+- The browser keeps the root key in IndexedDB as a non-extractable key, so you still log in once per browser.
+
+What it does not cover:
+
+- The page's JavaScript is itself served through the tunnel. This protects against someone reading the traffic, not against a provider that actively sends you modified code.
+- HKDF is fast, so this relies on a password that is hard to guess. The generated 24 character one is fine, don't replace it with a short one.
+- The size and timing of messages are still visible, for example while you type.
+- The browser only offers the crypto API on HTTPS or localhost, so plain HTTP on another address won't work.
 
 ## Configuration (`config.json`)
 

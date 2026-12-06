@@ -1,18 +1,19 @@
 mod auth;
 mod client;
+mod crypto;
 mod files;
 mod query;
+mod rpc;
 mod term;
-mod tus;
+mod upload;
 mod ws;
 
 use axum::{
     body::Body,
-    extract::DefaultBodyLimit,
     http::{header, StatusCode, Uri},
     middleware,
     response::{IntoResponse, Response},
-    routing::{get, head, post},
+    routing::{get, post},
     Router,
 };
 use clap::{Parser, Subcommand};
@@ -47,6 +48,10 @@ fn d_bind() -> String {
 
 pub struct App {
     pub cfg: Config,
+    /// crypto::auth_token(password), what /api/login compares against.
+    pub auth_token: String,
+    /// crypto::master_key(password), the root of every session key.
+    pub key: [u8; 32],
     pub sessions: auth::Sessions,
     pub terms: term::TermManager,
     pub events: tokio::sync::broadcast::Sender<term::Event>,
@@ -227,6 +232,8 @@ async fn serve(cfg_path: &str) {
         sessions: auth::Sessions::load("sessions.json"),
         terms: term::TermManager::new(events.clone()),
         events,
+        auth_token: crypto::auth_token(&cfg.password),
+        key: crypto::master_key(&cfg.password),
         cfg: cfg.clone(),
     });
 
@@ -235,23 +242,8 @@ async fn serve(cfg_path: &str) {
         .route("/api/login", post(auth::login))
         .route("/api/logout", post(auth::logout))
         .route("/api/me", get(auth::me))
-        .route("/api/files", get(files::list_dir))
-        .route("/api/file", get(files::read_file).put(files::write_file))
-        .route("/api/file/download", get(files::download))
-        .route(
-            "/api/file/upload",
-            post(files::upload).layer(DefaultBodyLimit::max(files::UPLOAD_MAX)),
-        )
-        .route("/api/tus", post(tus::create))
-        .route(
-            "/api/tus/{id}/{dest}",
-            head(tus::head)
-                .patch(tus::patch)
-                .delete(tus::delete)
-                // Bodies are streamed to disk, and chunks are capped by the client.
-                .layer(DefaultBodyLimit::disable()),
-        )
-        .route("/api/fs", post(files::fs_op))
+        // Everything else, file operations included, goes over the
+        // encrypted WebSocket.
         .route("/ws", get(ws::ws_handler))
         .layer(middleware::from_fn_with_state(app.clone(), auth::auth_mw))
         .with_state(app.clone());
